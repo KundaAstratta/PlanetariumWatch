@@ -2,5 +2,6 @@
     <string id="AppName">PlanetariumWatch</string>
 
     <string id="invertDisplayTitle">Invert display (12h to the top)</string>
+    <string id="southernHemisphereTitle">Southern hemisphere (moon view)</string>
 
 </strings>
