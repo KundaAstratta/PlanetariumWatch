@@ -4,6 +4,8 @@ import Toybox.WatchUi;
 
 class PlanetariumWatchApp extends Application.AppBase {
 
+    private var _view as PlanetariumWatchView or Null = null;
+
     function initialize() {
         AppBase.initialize();
     }
@@ -18,7 +20,18 @@ class PlanetariumWatchApp extends Application.AppBase {
 
     // Return the initial view of your application here
     function getInitialView() as [Views] or [Views, InputDelegates] {
-        return [ new PlanetariumWatchView() ];
+        var view = new PlanetariumWatchView();
+        _view = view;
+        return [ view ];
+    }
+
+    //! Réglages modifiés depuis Garmin Connect : la vue relit ses propriétés.
+    function onSettingsChanged() as Void {
+        var view = _view;
+        if (view != null) {
+            view.loadSettings();
+        }
+        WatchUi.requestUpdate();
     }
 
 }
