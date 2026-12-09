@@ -1,1 +1,7 @@
 project.manifest = manifest.xml
+
+# Compile only the source/ folder. By default Connect IQ compiles every .mc
+# file of the project folder and all its subfolders, which picks up copies of
+# the code (e.g. Claude Code worktrees in .claude/worktrees/) and fails with
+# "Redefinition" errors.
+base.sourcePath = source
