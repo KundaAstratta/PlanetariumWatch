@@ -101,7 +101,7 @@ Les anomalies sont classées par criticité. L'origine est indiquée entre paren
 | m14 | M | `strings.xml` | `AppName` renommé en « EventHorizon », hors du périmètre de l'audit | **Non repris** (à confirmer par l'auteur) |
 | m15 | H | Dépôt | `bin/` (`.prg`, `.mir`, debug XML) et `.DS_Store` sont versionnés | Recommandé : `.gitignore` + `git rm -r --cached bin .DS_Store` (non appliqué) |
 | m16 | H | `Time.now().value()` | `Number` 32 bits : débordement en 2038 (contrainte de l'API Garmin). Table JPL valable de 1800 à 2050 | Documenté ; aucune action possible côté application |
-| m17 | H | Lune | Dessinée comme vue de l'hémisphère nord (croissant éclairé à droite) | Documenté ; un réglage « hémisphère sud » est envisageable |
+| m17 | H | Lune | Dessinée comme vue de l'hémisphère nord (croissant éclairé à droite) | Réglage « Southern hemisphere » ajouté après l'audit (`DialGeometry.moonLitOnRight`, testé) |
 
 ---
 

@@ -212,6 +212,17 @@ function testAngle24h(logger as Test.Logger) as Boolean {
 }
 
 (:test)
+function testMoonLitSideDependsOnHemisphere(logger as Test.Logger) as Boolean {
+    // Premier quartier (0,25) : éclairé à droite au nord, à gauche au sud.
+    Test.assertMessage(DialGeometry.moonLitOnRight(0.25, false), "nord, croissante → droite");
+    Test.assertMessage(!DialGeometry.moonLitOnRight(0.25, true), "sud, croissante → gauche");
+    // Dernier quartier (0,75) : l'inverse.
+    Test.assertMessage(!DialGeometry.moonLitOnRight(0.75, false), "nord, décroissante → gauche");
+    Test.assertMessage(DialGeometry.moonLitOnRight(0.75, true), "sud, décroissante → droite");
+    return true;
+}
+
+(:test)
 function testBurnInOffsetMovesEveryMinute(logger as Test.Logger) as Boolean {
     var previous = DialGeometry.burnInOffset(1439);
     for (var minute = 0; minute < 1440; minute++) {

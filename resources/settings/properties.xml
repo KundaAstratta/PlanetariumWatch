@@ -1,3 +1,4 @@
 <properties>
     <property id="invertDisplay" type="boolean">false</property>
+    <property id="southernHemisphere" type="boolean">false</property>
 </properties>

@@ -52,6 +52,7 @@ class PlanetariumWatchView extends WatchUi.WatchFace {
     // ---------- État ----------
     private var _isInSleepMode as Boolean = false;
     private var _invertDisplay as Boolean = false;
+    private var _southernHemisphere as Boolean = false;
 
     // Champ d'étoiles déterministe, précalculé une seule fois.
     private var _starX as Array<Number> = [] as Array<Number>;
@@ -72,6 +73,7 @@ class PlanetariumWatchView extends WatchUi.WatchFace {
     //! PlanetariumWatchApp.onSettingsChanged().
     function loadSettings() as Void {
         _invertDisplay = readBooleanProperty("invertDisplay", false);
+        _southernHemisphere = readBooleanProperty("southernHemisphere", false);
     }
 
     //! Lecture défensive d'une propriété booléenne : clé absente
@@ -418,8 +420,8 @@ class PlanetariumWatchView extends WatchUi.WatchFace {
     // ===================== Lune =====================
 
     //! Phase de la Lune (affichée uniquement s'il y a des notifications),
-    //! près du repère 19 h 30. Vue de l'hémisphère nord : croissant éclairé à
-    //! droite pendant la lune croissante.
+    //! près du repère 19 h 30. Côté éclairé selon l'hémisphère choisi dans
+    //! les réglages (nord par défaut : croissant à droite en lune croissante).
     private function drawMoonPhase(dc as Dc) as Void {
         if (System.getDeviceSettings().notificationCount <= 0) {
             return;
@@ -439,13 +441,13 @@ class PlanetariumWatchView extends WatchUi.WatchFace {
         // de demi-axe horizontal R·cos(2π·phase) : fraction éclairée
         // k = (1 − cos(2π·phase)) / 2.
         var terminator = Math.cos(_moonPhase * DialGeometry.TWO_PI);
-        var waxing = _moonPhase <= 0.5;
+        var litOnRight = DialGeometry.moonLitOnRight(_moonPhase, _southernHemisphere);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         for (var y = -moonRadius; y <= moonRadius; y++) {
             var halfChord = Math.sqrt(moonRadius * moonRadius - y * y);
             var limb = Math.round(halfChord).toNumber();
             var edge = Math.round(halfChord * terminator).toNumber();
-            if (waxing) {
+            if (litOnRight) {
                 dc.drawLine(moonX + edge, moonY + y, moonX + limb, moonY + y);
             } else {
                 dc.drawLine(moonX - limb, moonY + y, moonX - edge, moonY + y);

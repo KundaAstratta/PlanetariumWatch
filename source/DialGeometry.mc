@@ -49,6 +49,16 @@ module DialGeometry {
         return polarToScreen(centerX, centerY, radius, -longitudeDeg * Astronomy.DEG_TO_RAD);
     }
 
+    //! Côté éclairé de la Lune tel que le voit l'observateur.
+    //! Hémisphère nord : à droite pendant la lune croissante (phase ≤ 0,5),
+    //! à gauche pendant la décroissante. Hémisphère sud : la Lune apparaît
+    //! tournée de 180°, donc le côté éclairé est inversé (le terminateur étant
+    //! symétrique haut/bas, un miroir horizontal suffit).
+    function moonLitOnRight(phase as Float, southernHemisphere as Boolean) as Boolean {
+        var waxing = phase <= 0.5;
+        return waxing != southernHemisphere;
+    }
+
     //! Décalage [dx, dy] (|dx|, |dy| ≤ 4 px) à appliquer en mode veille pour
     //! qu'aucun pixel ne reste allumé au même endroit d'une minute à l'autre.
     function burnInOffset(minuteOfDay as Number) as [Number, Number] {
