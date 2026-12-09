@@ -1,651 +1,500 @@
+import Toybox.Application;
 import Toybox.Graphics;
 import Toybox.Lang;
-import Toybox.System;
-import Toybox.WatchUi;
-import Toybox.Time.Gregorian;
 import Toybox.Math;
-import Toybox.ActivityMonitor;
+import Toybox.System;
+import Toybox.Time;
+import Toybox.Time.Gregorian;
+import Toybox.WatchUi;
 
+//! Cadran « Planetarium » : couche de RENDU uniquement.
+//! - Physique (positions planétaires, phase lunaire) : module Astronomy.
+//! - Géométrie du cadran (temps → angle, polaire → pixels) : module DialGeometry.
+//! - Réglages utilisateur : lus une fois, rechargés par onSettingsChanged().
 class PlanetariumWatchView extends WatchUi.WatchFace {
 
+    // ---------- Palette ----------
+    const COLOR_NIGHT = 0x001133;
+    const COLOR_GOLD = 0xFFD700;
+    const COLOR_ORANGE = 0xFF8C00;
+    const COLOR_RED_ORANGE = 0xFF4500;
+    const COLOR_SUN = 0xFFFF00;
+    const COLOR_ORBIT = 0x333333;
+
+    // ---------- Système solaire (styles de rendu, échelle non physique) ----------
+    const SUN_SIZE = 17;
+    //! Planètes dessinées. La Terre, point d'observation, n'est pas représentée :
+    //! ce sont les cinq planètes visibles à l'œil nu.
+    const DRAWN_PLANETS = [Astronomy.MERCURY, Astronomy.VENUS, Astronomy.MARS,
+                           Astronomy.JUPITER, Astronomy.SATURN];
+    //! Rayon d'orbite (fraction de l'espace disponible), même ordre que DRAWN_PLANETS.
+    const PLANET_ORBIT_FRACTION = [0.25, 0.40, 0.58, 0.78, 0.97];
+    //! Rayon du disque en pixels, même ordre que DRAWN_PLANETS.
+    const PLANET_SIZE = [7, 8, 8, 11, 10];
+    //! Couleur, même ordre que DRAWN_PLANETS.
+    const PLANET_COLOR = [0xC0C0C0, 0xFFFFFF, 0xFF4500, 0xFF8C00, 0xFFD700];
+
+    // ---------- Champ d'étoiles ----------
+    const STAR_COUNT = 200;
+    const LCG_MULTIPLIER = 1664525;
+    const LCG_INCREMENT = 1013904223;
+
+    const MONTH_NAMES = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+                         "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+    const LOW_BATTERY_PERCENT = 20.0;
+
+    // ---------- Géométrie (calculée dans onLayout) ----------
     private var _centerX as Number = 0;
     private var _centerY as Number = 0;
-    private var _radius as Number = 0;
-    private var _radiusMarkers as Number = 0;
-    private var _hasNotifications as Boolean = false;
-    private var _isInSleepMode = false;
+    private var _radius as Number = 0;          // rayon de la zone planétaire
+    private var _radiusMarkers as Number = 0;   // rayon du bord du cadran
 
+    // ---------- État ----------
+    private var _isInSleepMode as Boolean = false;
+    private var _invertDisplay as Boolean = false;
+
+    // Champ d'étoiles déterministe, précalculé une seule fois.
+    private var _starX as Array<Number> = [] as Array<Number>;
+    private var _starY as Array<Number> = [] as Array<Number>;
+    private var _starSize as Array<Number> = [] as Array<Number>;
+
+    // Cache astronomique, recalculé au plus une fois par minute.
+    private var _astroMinute as Number = -1;
+    private var _planetLongitudes as Array<Float> = [] as Array<Float>;
+    private var _moonPhase as Float = 0.0;
 
     function initialize() {
         WatchFace.initialize();
+        loadSettings();
+    }
+
+    //! (Re)lit les réglages utilisateur. Appelé à l'initialisation et par
+    //! PlanetariumWatchApp.onSettingsChanged().
+    function loadSettings() as Void {
+        _invertDisplay = readBooleanProperty("invertDisplay", false);
+    }
+
+    //! Lecture défensive d'une propriété booléenne : clé absente
+    //! (InvalidKeyException) ou valeur d'un autre type → valeur par défaut.
+    private function readBooleanProperty(key as String, defaultValue as Boolean) as Boolean {
+        try {
+            var value = Application.Properties.getValue(key);
+            if (value instanceof Lang.Boolean) {
+                return value;
+            }
+        } catch (ex) {
+            // Propriété absente : on garde la valeur par défaut.
+        }
+        return defaultValue;
     }
 
     function onLayout(dc as Dc) as Void {
-        _centerX = dc.getWidth() / 2;
-        _centerY = dc.getHeight() / 2;
-        _radius = (_centerX < _centerY ? _centerX : _centerY) - 20;
-        _radiusMarkers = dc.getWidth() /2;
+        var width = dc.getWidth();
+        var height = dc.getHeight();
+        _centerX = width / 2;
+        _centerY = height / 2;
+        var halfSize = (_centerX < _centerY) ? _centerX : _centerY;
+        _radiusMarkers = halfSize;
+        _radius = halfSize - 20;
+        if (_radius < 30) {
+            _radius = 30; // garde : jamais de rayon négatif sur un écran atypique
+        }
+        precomputeStarField(width, height);
+    }
+
+    //! Champ d'étoiles pseudo-aléatoire à graine constante (même ciel à chaque
+    //! démarrage), généré par un LCG 32 bits.
+    private function precomputeStarField(width as Number, height as Number) as Void {
+        _starX = new Array<Number>[STAR_COUNT];
+        _starY = new Array<Number>[STAR_COUNT];
+        _starSize = new Array<Number>[STAR_COUNT];
+        var seed = 1;
+        for (var i = 0; i < STAR_COUNT; i++) {
+            seed = (seed * LCG_MULTIPLIER + LCG_INCREMENT) & 0x7FFFFFFF;
+            _starX[i] = seed % width;
+            seed = (seed * LCG_MULTIPLIER + LCG_INCREMENT) & 0x7FFFFFFF;
+            _starY[i] = seed % height;
+            seed = (seed * LCG_MULTIPLIER + LCG_INCREMENT) & 0x7FFFFFFF;
+            _starSize[i] = (seed % 10 > 7) ? 2 : 1; // 20 % d'étoiles plus grandes
+        }
     }
 
     function onUpdate(dc as Dc) as Void {
-         // Fond bleu nuit étoilé
-        dc.setColor(0x001133, 0x001133);
+        var clockTime = System.getClockTime();
+        if (_isInSleepMode) {
+            drawSleepMode(dc, clockTime);
+            return;
+        }
+
+        // Un seul instant de référence pour toute la trame.
+        var now = Time.now();
+        updateAstronomy(now.value());
+        var date = Gregorian.info(now, Time.FORMAT_SHORT);
+
+        dc.setColor(COLOR_NIGHT, COLOR_NIGHT);
         dc.clear();
-
-        // TEST sleep mode
-        //_isInSleepMode = true;
-        // TEST sleep mode
-
-        if (!_isInSleepMode) {
-            drawConcentricBackground(dc);
-            drawStarField(dc);
-            drawHourMarkers(dc);
-            drawCurvedMonth(dc); 
-            drawPlanets(dc);
-            drawHourIndicator(dc); 
-            drawMoonPhase(dc); // Nouvelle fonction pour la lune
-            drawSystemInfo(dc);
-            drawShootingStar(dc);
-        }
-        if (_isInSleepMode) {      
-            var clockTime = System.getClockTime();
-            var hours = clockTime.hour;
-            var minutes = clockTime.min;
-            drawNebulaSleepMode(dc,hours,minutes);
-        }
+        drawConcentricBackground(dc);
+        drawStarField(dc, 0, 0);
+        drawHourMarkers(dc);
+        drawCurvedMonth(dc, date.month as Number);
+        drawPlanets(dc);
+        drawHourIndicator(dc, clockTime);
+        drawMoonPhase(dc);
+        drawSystemInfo(dc, date.day as Number);
+        drawShootingStar(dc, clockTime);
     }
+
+    //! Recalcule positions planétaires et phase lunaire si la minute a changé.
+    private function updateAstronomy(nowUnix as Number) as Void {
+        var minute = nowUnix / 60;
+        if (minute == _astroMinute) {
+            return;
+        }
+        _astroMinute = minute;
+        var longitudes = new Array<Float>[DRAWN_PLANETS.size()];
+        for (var i = 0; i < DRAWN_PLANETS.size(); i++) {
+            longitudes[i] = Astronomy.heliocentricLongitude(DRAWN_PLANETS[i], nowUnix);
+        }
+        _planetLongitudes = longitudes;
+        _moonPhase = Astronomy.lunarPhase(nowUnix);
+    }
+
+    // ===================== Fond =====================
 
     private function drawConcentricBackground(dc as Dc) as Void {
-        // Couleurs du dégradé du plus foncé au plus clair
+        // Dégradé du centre (très sombre) vers l'extérieur (bleu nuit plus clair)
         var colors = [
-            0x000510, // Centre: Bleu très très sombre
-            0x000A18,
-            0x001020,
-            0x001528,
-            0x001A30,
-            0x002038,
-            0x002540,
-            0x003048,
-            0x003550,
-            0x004060  // Extérieur: Bleu nuit plus clair
+            0x000510, 0x000A18, 0x001020, 0x001528, 0x001A30,
+            0x002038, 0x002540, 0x003048, 0x003550, 0x004060
         ];
         var maxRadius = _radius + 20;
-        var numRings = colors.size();
-        
-        // Dessiner les cercles concentriques du plus grand au plus petit
-        for (var i = numRings - 1; i >= 0; i--) {
-            var ringRadius = maxRadius * (i + 1) / numRings;
+        var ringCount = colors.size();
+        // Du plus grand au plus petit cercle
+        for (var i = ringCount - 1; i >= 0; i--) {
             dc.setColor(colors[i], Graphics.COLOR_TRANSPARENT);
-            dc.fillCircle(_centerX, _centerY, ringRadius);
+            dc.fillCircle(_centerX, _centerY, maxRadius * (i + 1) / ringCount);
         }
     }
 
-    private function drawStarField(dc as Dc) as Void {
+    //! Dessine le champ d'étoiles précalculé, décalé de (dx, dy) pixels.
+    private function drawStarField(dc as Dc, dx as Number, dy as Number) as Void {
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-
-        // Vous pouvez ajuster le nombre d'étoiles ici
-        var numStars = 200;
-        var width = dc.getWidth();
-        var height = dc.getHeight();
-
-        // Utilise une graine (seed) constante pour que le champ d'étoiles soit
-        // identique à chaque appel. C'est un simple générateur pseudo-aléatoire.
-        var seed = 1;
-
-        for (var i = 0; i < numStars; i++) {
-            // Génère une coordonnée X pseudo-aléatoire
-            seed = (seed * 1664525 + 1013904223) & 0x7FFFFFFF;
-            var x = seed % width;
-
-            // Génère une coordonnée Y pseudo-aléatoire
-            seed = (seed * 1664525 + 1013904223) & 0x7FFFFFFF;
-            var y = seed % height;
-
-            // Fait varier la taille des étoiles pour un effet plus naturel
-            // 30% des étoiles seront un peu plus grandes.
-            seed = (seed * 1664525 + 1013904223) & 0x7FFFFFFF;
-            var size = (seed % 10 > 7) ? 2 : 1;
-
-            dc.fillCircle(x, y, size);
+        for (var i = 0; i < _starX.size(); i++) {
+            dc.fillCircle(_starX[i] + dx, _starY[i] + dy, _starSize[i]);
         }
     }
+
+    // ===================== Cadran 24 h =====================
 
     private function drawHourMarkers(dc as Dc) as Void {
-        dc.setColor(0xFFD700, Graphics.COLOR_TRANSPARENT);
+        dc.setColor(COLOR_GOLD, Graphics.COLOR_TRANSPARENT);
         dc.setPenWidth(1);
-        
+
         var outerRadius = _radiusMarkers - 5;
-        var innerRadius = _radiusMarkers - 20; // Allongé de 15 à 20 (5 pixels de plus)
-        
-        // Dessiner les traits d'heures
+        var innerRadius = _radiusMarkers - 20;
+        var dotRadius = _radiusMarkers - 8;
+        var hourStep = DialGeometry.TWO_PI / 24.0;
+
         for (var i = 0; i < 24; i++) {
-            var angle = (i * Math.PI * 2) / 24 - Math.PI / 2;
+            // Trait horaire
+            var angle = i * hourStep - DialGeometry.HALF_PI;
             var cos = Math.cos(angle);
             var sin = Math.sin(angle);
-            
-            var x1 = _centerX + outerRadius * cos;
-            var y1 = _centerY + outerRadius * sin;
-            var x2 = _centerX + innerRadius * cos;
-            var y2 = _centerY + innerRadius * sin;
-            
-            dc.drawLine(x1, y1, x2, y2);
-            
-            // Ajouter 3 points entre ce trait et le suivant
-            dc.setColor(0xFFD700, Graphics.COLOR_TRANSPARENT); // Couleur or pour les points
+            dc.drawLine(_centerX + outerRadius * cos, _centerY + outerRadius * sin,
+                        _centerX + innerRadius * cos, _centerY + innerRadius * sin);
+
+            // 3 points de quart d'heure jusqu'au trait suivant
             for (var j = 1; j <= 3; j++) {
-                // Calculer l'angle pour chaque point (répartition égale)
-                var nextHourAngle = ((i + 1) * Math.PI * 2) / 24 - Math.PI / 2;
-                var pointAngle = angle + (nextHourAngle - angle) * j / 4;
-                
-                var pointCos = Math.cos(pointAngle);
-                var pointSin = Math.sin(pointAngle);
-                
-                // Position des points (plus près du bord extérieur)
-                var pointRadius = _radiusMarkers - 8;
-                var pointX = _centerX + pointRadius * pointCos;
-                var pointY = _centerY + pointRadius * pointSin;
-                
-                // Dessiner le point
-                dc.fillCircle(pointX, pointY, 1);
+                var dotAngle = angle + hourStep * j / 4.0;
+                dc.fillCircle(_centerX + dotRadius * Math.cos(dotAngle),
+                              _centerY + dotRadius * Math.sin(dotAngle), 1);
             }
         }
-        
-        // Numéros des heures principales
-        // Lit le paramètre utilisateur pour déterminer les labels
-        var isInverted = Application.getApp().getProperty("invertDisplay");
 
-        var topLabel = "0";
-        var bottomLabel = "12";
-        var leftLabel = "18";
-        var rightLabel = "6";
+        // Libellés principaux, tournés de 180° si « 12 h en haut »
+        var topLabel = _invertDisplay ? "12" : "0";
+        var bottomLabel = _invertDisplay ? "0" : "12";
+        var leftLabel = _invertDisplay ? "6" : "18";
+        var rightLabel = _invertDisplay ? "18" : "6";
 
-        if (isInverted) {
-            topLabel = "12";
-            bottomLabel = "0";
-            leftLabel = "6";
-            rightLabel = "18";
-        }
-
-        // Dessine les labels en fonction de la condition
-        dc.setColor(0xFFD700, Graphics.COLOR_TRANSPARENT);  
-        dc.drawText(_centerX, _centerY - _radiusMarkers * 0.92, Graphics.FONT_XTINY, topLabel, Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawText(_centerX, _centerY + _radiusMarkers * 0.78, Graphics.FONT_XTINY, bottomLabel, Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawText(_centerX - _radiusMarkers * 0.82, _centerY - _radiusMarkers * 0.08, Graphics.FONT_XTINY, leftLabel, Graphics.TEXT_JUSTIFY_CENTER);
-        dc.drawText(_centerX + _radiusMarkers * 0.82, _centerY - _radiusMarkers * 0.08, Graphics.FONT_XTINY, rightLabel, Graphics.TEXT_JUSTIFY_CENTER);
-
+        var font = Graphics.FONT_XTINY;
+        dc.drawText(_centerX, _centerY - _radiusMarkers * 0.92, font, topLabel, Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(_centerX, _centerY + _radiusMarkers * 0.78, font, bottomLabel, Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(_centerX - _radiusMarkers * 0.82, _centerY - _radiusMarkers * 0.08, font, leftLabel, Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(_centerX + _radiusMarkers * 0.82, _centerY - _radiusMarkers * 0.08, font, rightLabel, Graphics.TEXT_JUSTIFY_CENTER);
     }
 
-    // NOUVELLE FONCTION pour dessiner le mois en suivant une courbe
-    private function drawCurvedMonth(dc as Dc) as Void {
-        // NOUVEAU : Tableau des noms des mois en anglais
-        var monthNames = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
-
-        // On récupère les informations de date avec le mois en tant que NUMÉRO (1-12)
-        var today = Gregorian.info(Time.now(), Time.FORMAT_SHORT);
-        var monthNumber = today.month;
-
-        // On sélectionne le nom du mois en anglais dans notre tableau
-        // (on soustrait 1 car les tableaux commencent à l'index 0)
-        var monthString = monthNames[monthNumber - 1];
-
-        // Le reste de la fonction est inchangé et dessinera le mot anglais
-        var font = Graphics.FONT_XTINY;
+    //! Mois en anglais (indépendant de la langue de la montre), écrit en arc
+    //! autour de la position « 2 h » du cadran.
+    private function drawCurvedMonth(dc as Dc, month as Number) as Void {
+        if (month < 1 || month > 12) {
+            return; // valeur impossible : on n'affiche rien plutôt que de planter
+        }
+        var monthString = MONTH_NAMES[month - 1];
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
 
         var textRadius = _radiusMarkers - 28;
-        var anglePerChar = 0.12; 
-        var totalAngle = monthString.length() * anglePerChar;
-        var centerAngle = (2.0 / 24.0) * Math.PI * 2 - Math.PI / 2;
-        var startAngle = centerAngle - (totalAngle / 2.0);
+        var anglePerChar = 0.12;
+        var centerAngle = (2.0 / 24.0) * DialGeometry.TWO_PI - DialGeometry.HALF_PI;
+        var startAngle = centerAngle - monthString.length() * anglePerChar / 2.0;
 
         for (var i = 0; i < monthString.length(); i++) {
-            var charAngle = startAngle + (i * anglePerChar);
-            var char = monthString.substring(i, i + 1);
-
-            var x = _centerX + textRadius * Math.cos(charAngle);
-            var y = _centerY + textRadius * Math.sin(charAngle);
-
-            dc.drawText(x, y, font, char, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+            var charAngle = startAngle + i * anglePerChar;
+            dc.drawText(_centerX + textRadius * Math.cos(charAngle),
+                        _centerY + textRadius * Math.sin(charAngle),
+                        Graphics.FONT_XTINY, monthString.substring(i, i + 1),
+                        Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         }
     }
 
-    private function drawPlanets(dc as Dc) as Void {
-        var planets = PlanetaryCalculations.getPlanetData();
-        var maxRadius = _radius * 0.8;
-        
-        // Dessiner le Soleil au centre
-        dc.setColor(0xFFFF00, Graphics.COLOR_TRANSPARENT); // Jaune
-        dc.fillCircle(_centerX, _centerY, PlanetaryCalculations.SUN_SIZE);
-
-        // Ajouter un cercle orange sur le bord du Soleil
-        dc.setColor(0xFF8C00, Graphics.COLOR_TRANSPARENT); // Orange
-        dc.setPenWidth(2);
-        dc.drawCircle(_centerX, _centerY, PlanetaryCalculations.SUN_SIZE);
-        
-        // Dessiner les orbites (cercles de guidage subtils)
-        dc.setColor(0x333333, Graphics.COLOR_TRANSPARENT);
-        dc.setPenWidth(1);
-        for (var i = 0; i < planets.size(); i++) {
-            var planet = planets[i];
-            var orbitRadius = maxRadius * planet[:orbit];
-            dc.drawCircle(_centerX, _centerY, orbitRadius);
-        }
-        
-        // Dessiner les planètes
-        for (var i = 0; i < planets.size(); i++) {
-            var planet = planets[i];
-            var angle = PlanetaryCalculations.calculatePlanetAngle(
-                planet[:period], planet[:offset]
-            );
-            var orbitRadius = maxRadius * planet[:orbit];
-            var position = PlanetaryCalculations.calculatePlanetPosition(
-                _centerX, _centerY, orbitRadius, angle
-            );
-            
-            dc.setColor(planet[:color], Graphics.COLOR_TRANSPARENT);
-            dc.fillCircle(position[0], position[1], planet[:size]);
-
-            // Dessiner les anneaux de Saturne
-            if (planet[:name].equals("Saturn")) {
-                drawSaturnRings(dc, position[0], position[1], planet[:size]);
-            }
-
-            // Dessiner la Grande Tache Rouge de Jupiter
-            if (planet[:name].equals("Jupiter")) {
-                drawJupiterSpot(dc, position[0], position[1], planet[:size], angle);
-            }
-
-        }
-    }
-
-    // Nouvelle fonction pour dessiner les anneaux de Saturne
-    private function drawSaturnRings(dc as Dc, planetX as Number, planetY as Number, planetSize as Number) as Void {
+    //! Jour du mois en arc autour de « 3 h 30 », et étoile rouge si la
+    //! batterie est faible.
+    private function drawSystemInfo(dc as Dc, day as Number) as Void {
+        var dayString = day.format("%02d");
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.setPenWidth(2);
-        
-        // Calculer la longueur du trait des anneaux (proportionnelle à la taille de la planète)
-        var ringLength = planetSize * 3.2;
-        var ringOffset = ringLength / 2;
-        
-        // Angle d'inclinaison des anneaux (peut être ajusté pour l'effet visuel)
-        var ringAngle = Math.PI / 6; // 30 degrés d'inclinaison
-        
-        // Calculer les points de début et fin du trait
-        var startX = planetX - ringOffset * Math.cos(ringAngle);
-        var startY = planetY - ringOffset * Math.sin(ringAngle);
-        var endX = planetX + ringOffset * Math.cos(ringAngle);
-        var endY = planetY + ringOffset * Math.sin(ringAngle);
-        
-        // Dessiner le trait principal des anneaux
-        dc.drawLine(startX, startY, endX, endY);
-        
-        // Optionnel : ajouter un deuxième anneau plus fin et plus long
-        dc.setPenWidth(1);
-        var outerRingLength = planetSize * 3;
-        var outerRingOffset = outerRingLength / 2;
-        
-        var outerStartX = planetX - outerRingOffset * Math.cos(ringAngle);
-        var outerStartY = planetY - outerRingOffset * Math.sin(ringAngle);
-        var outerEndX = planetX + outerRingOffset * Math.cos(ringAngle);
-        var outerEndY = planetY + outerRingOffset * Math.sin(ringAngle);
-        
-        dc.drawLine(outerStartX, outerStartY, outerEndX, outerEndY);
-    }
 
-    // VERSION MISE À JOUR : Tache Rouge en forme d'ellipse
-    private function drawJupiterSpot(dc as Dc, planetX as Number, planetY as Number, planetSize as Number, planetAngle as Float) as Void {
-        // --- 1. Dessin des bandes nuageuses (inchangé) ---
-        dc.setColor(0xDDDDDD, Graphics.COLOR_TRANSPARENT);
-        dc.setPenWidth(2);
-        var bandY1 = planetY - planetSize * 0.3;
-        var bandY2 = planetY + planetSize * 0.3;
-        var bandWidth = planetSize * 0.80;
-        dc.drawLine(planetX - bandWidth, bandY1, planetX + bandWidth, bandY1);
-        dc.drawLine(planetX - bandWidth, bandY2, planetX + bandWidth, bandY2);
+        var textRadius = _radiusMarkers - 28;
+        var baseSpacing = 0.12;
+        var digitSpacing = baseSpacing + 0.02; // écart angulaire entre les deux chiffres
+        var centerAngle = (3.5 / 24.0) * DialGeometry.TWO_PI - DialGeometry.HALF_PI;
+        var tensAngle = centerAngle - digitSpacing / 2.0;
+        var unitsAngle = centerAngle + digitSpacing / 2.0;
+        var justification = Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER;
 
-        // --- 2. Dessin de la Grande Tache Rouge en tant qu'ellipse ---
-        
-        // Définir les dimensions de l'ellipse (plus large que haute)
-        var ellipseWidth = planetSize * 0.5;
-        var ellipseHeight = planetSize * 0.2;
+        dc.drawText(_centerX + textRadius * Math.cos(tensAngle), _centerY + textRadius * Math.sin(tensAngle),
+                    Graphics.FONT_XTINY, dayString.substring(0, 1), justification);
+        dc.drawText(_centerX + textRadius * Math.cos(unitsAngle), _centerY + textRadius * Math.sin(unitsAngle),
+                    Graphics.FONT_XTINY, dayString.substring(1, 2), justification);
 
-        // Le centre de l'ellipse reste au même endroit (position fixe)
-        var spotCenterX = planetX;
-        var spotCenterY = planetY + (planetSize * 0.6);
-
-        // Calculer le coin supérieur gauche requis par fillEllipse()
-        var topLeftX = spotCenterX - (ellipseWidth / 2);
-        var topLeftY = spotCenterY - (ellipseHeight / 2);
-        
-        // Dessiner l'ellipse
-        dc.setColor(0xFF4500, Graphics.COLOR_TRANSPARENT);
-        dc.fillEllipse(topLeftX.toNumber(), topLeftY.toNumber(), ellipseWidth.toNumber(), ellipseHeight.toNumber());
-    }
-    
-    private function drawShootingStar(dc as Dc) as Void {
-        var clockTime = System.getClockTime();
-        
-        // Calcul de la position 
-        // L'angle commence à 0h en haut (12h position) et tourne dans le sens horaire
-        
-        var isInverted = Application.getApp().getProperty("invertDisplay");
-        var currentHour = clockTime.hour;
-
-        if (isInverted) {
-            // Ajoute 12 heures pour une rotation de 180 degrés
-            currentHour = (clockTime.hour + 12) % 24;
+        if (System.getSystemStats().battery < LOW_BATTERY_PERCENT) {
+            var starAngle = unitsAngle + baseSpacing * 1.5;
+            drawStar(dc, _centerX + textRadius * Math.cos(starAngle),
+                     _centerY + textRadius * Math.sin(starAngle), 12, Graphics.COLOR_RED);
         }
-        
-        // Utilise "currentHour" au lieu de "clockTime.hour"
-        var totalMinutes = currentHour * 60 + clockTime.min + clockTime.sec / 60.0;
-        // --- Fin de la modification ---
+    }
 
-        var angle24h = (totalMinutes / (24 * 60)) * Math.PI * 2 - Math.PI / 2;
+    //! Point rouge sur les graduations, à l'heure exacte (minute près).
+    private function drawHourIndicator(dc as Dc, clockTime as System.ClockTime) as Void {
+        var angle = DialGeometry.angle24h(clockTime.hour, clockTime.min, 0, _invertDisplay);
+        var position = DialGeometry.polarToScreen(_centerX, _centerY, (_radiusMarkers - 12).toFloat(), angle);
 
+        dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
+        dc.fillCircle(position[0], position[1], 4);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(1);
+        dc.drawCircle(position[0], position[1], 4);
+    }
 
-        // Une seule étoile filante indiquant le temps sur 24h
-        var starRadius = _radius * 0.88; // Position entre les orbites planétaires
-        var starX = _centerX + starRadius * Math.cos(angle24h);
-        var starY = _centerY + starRadius * Math.sin(angle24h);
-        
-        // Dessiner l'étoile filante principale (AGRANDIE)
-        drawStar(dc, starX, starY, 15, Graphics.COLOR_DK_RED); // Taille augmentée de 10 à 18
-        
-        // Arc de cercle léger pour la traînée (suit la trajectoire circulaire)
+    //! Étoile filante indiquant l'heure sur 24 h (secondes incluses), avec
+    //! sa traînée en arc de cercle.
+    private function drawShootingStar(dc as Dc, clockTime as System.ClockTime) as Void {
+        var angle = DialGeometry.angle24h(clockTime.hour, clockTime.min, clockTime.sec, _invertDisplay);
+        var starRadius = _radius * 0.88;
+        var starX = _centerX + starRadius * Math.cos(angle);
+        var starY = _centerY + starRadius * Math.sin(angle);
+
+        drawStar(dc, starX, starY, 15, Graphics.COLOR_DK_RED);
+
+        // Traînée principale (≈ 8,6°) puis prolongement plus clair (≈ 14,3°)
+        var trailEnd = angle - 0.15;
         dc.setPenWidth(4);
-        dc.setColor(0xFF8C00, Graphics.COLOR_TRANSPARENT);
-        
-        // Calculer l'arc en arrière de l'étoile (sens inverse de rotation)
-        var arcLength = 0.15; // Longueur de l'arc en radians (environ 8.6 degrés)
-        var startArcAngle = angle24h - arcLength;
-        var endArcAngle = angle24h;
-        
-        // Dessiner l'arc principal
-        drawArc(dc, _centerX, _centerY, starRadius, startArcAngle, endArcAngle);
-        
-        // Arc de dégradé plus léger et plus long
+        dc.setColor(COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
+        drawArc(dc, starRadius, trailEnd, angle);
         dc.setPenWidth(2);
         dc.setColor(0xFFB347, Graphics.COLOR_TRANSPARENT);
-        var extendedArcLength = 0.25; // Arc plus long pour l'effet de dégradé
-        var extendedStartAngle = angle24h - extendedArcLength;
-        drawArc(dc, _centerX, _centerY, starRadius, extendedStartAngle, startArcAngle);
-        
-        // Ajout d'un halo autour de l'étoile pour plus de visibilité
-        dc.setPenWidth(2);
-        dc.setColor(0xFF4500, Graphics.COLOR_TRANSPARENT); // Rouge-orange plus vif
-        dc.drawCircle(starX, starY, 17); // Cercle de halo autour de l'étoile
+        drawArc(dc, starRadius, angle - 0.25, trailEnd);
 
+        // Halo
+        dc.setColor(COLOR_RED_ORANGE, Graphics.COLOR_TRANSPARENT);
+        dc.drawCircle(starX, starY, 17);
     }
 
-    // Fonction helper pour dessiner un arc de cercle
-    private function drawArc(dc , centerX , centerY , radius , startAngle , endAngle) as Void {
-        var numSegments = 8; // Nombre de segments pour approximer l'arc
-        var angleStep = (endAngle - startAngle) / numSegments;
-        
-        var prevX = centerX + radius * Math.cos(startAngle);
-        var prevY = centerY + radius * Math.sin(startAngle);
-        
-        for (var i = 1; i <= numSegments; i++) {
+    //! Arc de cercle centré sur le cadran, approché par 8 segments.
+    private function drawArc(dc as Dc, radius as Float, startAngle as Float, endAngle as Float) as Void {
+        var segmentCount = 8;
+        var angleStep = (endAngle - startAngle) / segmentCount;
+        var prevX = _centerX + radius * Math.cos(startAngle);
+        var prevY = _centerY + radius * Math.sin(startAngle);
+        for (var i = 1; i <= segmentCount; i++) {
             var currentAngle = startAngle + i * angleStep;
-            var currentX = centerX + radius * Math.cos(currentAngle);
-            var currentY = centerY + radius * Math.sin(currentAngle);
-            
+            var currentX = _centerX + radius * Math.cos(currentAngle);
+            var currentY = _centerY + radius * Math.sin(currentAngle);
             dc.drawLine(prevX, prevY, currentX, currentY);
-            
             prevX = currentX;
             prevY = currentY;
         }
     }
 
-
-    // NOUVELLE FONCTION : Point rouge indiquant l'heure exacte sur le cadran
-    private function drawHourIndicator(dc as Dc) as Void {
-        var clockTime = System.getClockTime();
-        
-        // Calcul de la position exacte sur 24h avec les minutes
-        var isInverted = Application.getApp().getProperty("invertDisplay");
-        var currentHour = clockTime.hour;
-
-        if (isInverted) {
-            // Ajoute 12 heures pour une rotation de 180 degrés
-            currentHour = (clockTime.hour + 12) % 24;
-        }
-        
-        // Utilise "currentHour" au lieu de "clockTime.hour"
-        var totalMinutes = currentHour * 60 + clockTime.min;
-        // --- Fin de la modification ---
-
-        var angle24h = (totalMinutes / (24 * 60.0)) * Math.PI * 2 - Math.PI / 2;
-        
-        // Position du point rouge au niveau des marques (même rayon que les marques dorées)
-        var indicatorRadius = _radiusMarkers - 12; // Même position que les marques dorées
-        var indicatorX = _centerX + indicatorRadius * Math.cos(angle24h);
-        var indicatorY = _centerY + indicatorRadius * Math.sin(angle24h);
-        
-        // Dessiner le point rouge
-        dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
-        dc.fillCircle(indicatorX, indicatorY, 4); // Point de taille 4
-        
-        // Ajouter un contour blanc pour une meilleure visibilité
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.setPenWidth(1);
-        dc.drawCircle(indicatorX, indicatorY, 4);
-    }
-
-    private function drawStar(dc, centerX, centerY, size, color) as Void {
+    //! Étoile pleine à 5 branches (rayon intérieur = size / 2, division entière).
+    private function drawStar(dc as Dc, centerX as Numeric, centerY as Numeric,
+                              size as Number, color as ColorType) as Void {
         dc.setColor(color, Graphics.COLOR_TRANSPARENT);
-        
-        var points = new Array<Array<Number>>[10];
+        var points = new Array<[Numeric, Numeric]>[10];
         for (var i = 0; i < 10; i++) {
-            var angle = i * Math.PI / 5;
+            var angle = i * Math.PI / 5 - DialGeometry.HALF_PI;
             var radius = (i % 2 == 0) ? size : size / 2;
-            var x = centerX + radius * Math.cos(angle - Math.PI / 2);
-            var y = centerY + radius * Math.sin(angle - Math.PI / 2);
-            points[i] = [x.toNumber(), y.toNumber()];
+            points[i] = [Math.round(centerX + radius * Math.cos(angle)),
+                         Math.round(centerY + radius * Math.sin(angle))];
         }
-        
         dc.fillPolygon(points);
     }
 
-     // NOUVELLE FONCTION : pour dessiner la phase de la Lune  
-     private function drawMoonPhase(dc as Dc) as Void {
-        var settings = System.getDeviceSettings();
-        _hasNotifications = settings.notificationCount > 0;
-        
-        if (_hasNotifications) {
-            // Position de la lune
-            var moonX = _centerX; 
-            var moonY = _centerY - _radiusMarkers * 0.92 + 47; // Positionner plus bas
-            var moonRadius = 15; 
+    // ===================== Système solaire =====================
 
-            //TEST
-            // NOUVEAU: Calcul de la position de la lune au niveau du marqueur 20h
-            moonRadius = 15;
-            // Angle pour 20h sur un cadran 24h
-            var angle20h = (19.5 / 24.0) * Math.PI * 2 - Math.PI / 2;
-            
-            // Le centre de la lune est positionné légèrement à l'intérieur du rayon des marqueurs
-            // pour qu'elle soit "sur" le cadran et non en dehors.
-            var moonRadiusPosition = _radiusMarkers - moonRadius - 15; 
-            
-            moonX = _centerX + moonRadiusPosition * Math.cos(angle20h);
-            moonY = _centerY + moonRadiusPosition * Math.sin(angle20h);
-            //TEST
-   
-            // Calcul de la phase de la Lune (formule plus fiable)
-            var today = Time.now();
-            var dateInfo = Gregorian.info(today, Time.FORMAT_SHORT);
-            
-            // Calcul du jour julien
-            var year = dateInfo.year;
-            var month = dateInfo.month;
-            var day = dateInfo.day;
-            
-            var ye = year;
-            var m = month;
-            if (month <= 2) {
-                ye = ye - 1;
-                m = m + 12;
-            }
-            var a = Math.floor(ye / 100);
-            var b = 2 - a + Math.floor(a / 4);
-            var julianDay = Math.floor(365.25 * (ye + 4716)) + Math.floor(30.6001 * (m + 1)) + day + b - 1524.5;
-            
-            // Phase de la lune (0 = Nouvelle Lune, 1 = Pleine Lune)
-            var lunarDaysSinceNewMoon = (julianDay - 2451550.1).toFloat(); // Jour julien de la Nouvelle Lune de janvier 2000
-            var phase = lunarDaysSinceNewMoon / 29.530588853;
-            phase = phase - Math.floor(phase);
+    //! Vue héliocentrique depuis le pôle nord de l'écliptique : point vernal à
+    //! droite, révolutions dans le sens antihoraire. Directions exactes
+    //! (longitudes vraies), distances non à l'échelle.
+    private function drawPlanets(dc as Dc) as Void {
+        var maxRadius = _radius * 0.8;
 
+        // Soleil
+        dc.setColor(COLOR_SUN, Graphics.COLOR_TRANSPARENT);
+        dc.fillCircle(_centerX, _centerY, SUN_SIZE);
+        dc.setColor(COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(2);
+        dc.drawCircle(_centerX, _centerY, SUN_SIZE);
 
-            // Dessiner l'ombre de la lune
-            var shadowColor = 0x001133;
-            
-            // Dessiner un cercle blanc pour la lune
-            dc.setColor(shadowColor, Graphics.COLOR_TRANSPARENT);
-            dc.fillCircle(moonX, moonY, moonRadius);
-            
-           
-            // Calculer le décalage de l'ombre pour un effet de croissant
-            var shadowOffset = Math.cos(phase * Math.PI * 2);
-            
-            // L'ombre est plus foncée au milieu du cycle (croissant/décroissant)
-            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-            
-            // Dessiner la partie ombragée
-            for (var y = -moonRadius; y <= moonRadius; y++) {
-                var x = Math.sqrt(moonRadius * moonRadius - y * y);
-                var xOffset = x * shadowOffset;
-                
-                // Si la phase est croissante
-                if (phase <= 0.5) {
-                    dc.drawLine(moonX + xOffset.toNumber(), moonY + y, moonX + x.toNumber(), moonY + y);
-                } 
-                // Si la phase est décroissante
-                else {
-                    dc.drawLine(moonX - x.toNumber(), moonY + y, moonX - xOffset.toNumber(), moonY + y);
-                }
-            }
-            dc.setColor(0xFF8C00, Graphics.COLOR_TRANSPARENT); // Orange
-            dc.setPenWidth(2);
-            dc.drawCircle(moonX, moonY, moonRadius);
+        // Orbites
+        dc.setColor(COLOR_ORBIT, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(1);
+        for (var i = 0; i < DRAWN_PLANETS.size(); i++) {
+            dc.drawCircle(_centerX, _centerY, maxRadius * PLANET_ORBIT_FRACTION[i]);
         }
-    }
 
-    // NOUVELLE FONCTION pour dessiner la date et l'icône de batterie en courbe
-    private function drawSystemInfo(dc as Dc) as Void {
-        // --- 1. Dessin de la date en courbe avec espacement ---
-        var today = Gregorian.info(Time.now(), Time.FORMAT_MEDIUM);
-        var dayString = today.day.format("%02d");
-
-        var font = Graphics.FONT_XTINY;
-        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-
-        var textRadius = _radiusMarkers - 28;
-        
-        // Espacement de base entre les centres des caractères
-        var baseSpacing = 0.12; 
-        // NOUVEAU : Espace supplémentaire à ajouter
-        var extraSpaceAngle = 0.02; // Ajustez cette valeur pour plus/moins d'espace
-
-        // L'angle de la position centrale (4h30) reste notre référence
-        var centerAngle = (3.5 / 24.0) * Math.PI * 2 - Math.PI / 2;
-        
-        // L'écart total entre les centres des deux chiffres sera la somme des espacements
-        var totalSpacing = baseSpacing + extraSpaceAngle;
-
-        // Calculer l'angle pour chaque chiffre en se basant sur le centre
-        var tensAngle = centerAngle - (totalSpacing / 2.0);
-        var unitsAngle = centerAngle + (totalSpacing / 2.0);
-
-        // Dessiner le premier chiffre (dizaines)
-        var tensChar = dayString.substring(0, 1);
-        var x1 = _centerX + textRadius * Math.cos(tensAngle);
-        var y1 = _centerY + textRadius * Math.sin(tensAngle);
-        dc.drawText(x1, y1, font, tensChar, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-        
-        // Dessiner le second chiffre (unités)
-        var unitsChar = dayString.substring(1, 2);
-        var x2 = _centerX + textRadius * Math.cos(unitsAngle);
-        var y2 = _centerY + textRadius * Math.sin(unitsAngle);
-        dc.drawText(x2, y2, font, unitsChar, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-
-
-        // --- 2. Vérification et dessin de l'icône de batterie ---
-        var stats = System.getSystemStats();
-        if (stats.battery < 20) {
-            // Positionner l'étoile juste après le chiffre des unités
-            var starAngle = unitsAngle + baseSpacing * 1.5;
-            
-            var starX = _centerX + textRadius * Math.cos(starAngle);
-            var starY = _centerY + textRadius * Math.sin(starAngle);
-            
-            drawStar(dc, starX, starY, 12, Graphics.COLOR_RED);
-        }
-    }
-
-    function drawNebulaSleepMode(dc, hours, minutes) {
-        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
-        dc.clear();     
-        // 1. Dessiner un arrière-plan d'étoiles discret
-       // drawFloatingParticles(dc, 200); 
-        drawStarField(dc);    
-        
-        // 2. Dessiner l'heure de manière sobre mais visible
-        // Heures dans le quart haut
-        var hoursY = _centerY - (dc.getHeight() * 0.25);
-        drawMinimalisteSleepModeTime(dc, hours.format("%02d"), _centerX, hoursY, Graphics.FONT_SYSTEM_LARGE);
-        
-        // Minutes décalées vers le bas et légèrement à droite
-        var minutesX = _centerX + (dc.getWidth() * 0.1);
-        var minutesY = _centerY - (dc.getHeight() * 0.05);
-        drawMinimalisteSleepModeTime(dc, minutes.format("%02d"), minutesX, minutesY, Graphics.FONT_SYSTEM_LARGE);
-
-    }
-/*
-    function drawFloatingParticles(dc, count) {
-        var localSeed = 12345; 
+        // Planètes
+        var count = (_planetLongitudes.size() < DRAWN_PLANETS.size())
+                    ? _planetLongitudes.size() : DRAWN_PLANETS.size();
         for (var i = 0; i < count; i++) {
-            localSeed = (localSeed * 1664525 + 1013904223) & 0x7FFFFFFF;
-            var x = localSeed % dc.getWidth();
-            localSeed = (localSeed * 1664525 + 1013904223) & 0x7FFFFFFF;
-            var y = localSeed % dc.getHeight();
-            
-            // Mélange de gris sombres et clairs pour plus de visibilité
-            var color = (localSeed % 10 > 7) ? Graphics.COLOR_LT_GRAY : Graphics.COLOR_DK_GRAY;
-            
-            dc.setColor(color, Graphics.COLOR_TRANSPARENT);
-            dc.fillCircle(x, y, 1);
+            var position = DialGeometry.eclipticToScreen(_centerX, _centerY,
+                maxRadius * PLANET_ORBIT_FRACTION[i], _planetLongitudes[i]);
+            var size = PLANET_SIZE[i];
+
+            dc.setColor(PLANET_COLOR[i], Graphics.COLOR_TRANSPARENT);
+            dc.fillCircle(position[0], position[1], size);
+
+            var planet = DRAWN_PLANETS[i];
+            if (planet == Astronomy.SATURN) {
+                drawSaturnRings(dc, position[0], position[1], size);
+            } else if (planet == Astronomy.JUPITER) {
+                drawJupiterDetails(dc, position[0], position[1], size);
+            }
         }
     }
-*/        
-    function drawMinimalisteSleepModeTime(dc, text, x, y, font) {     
-        // Texte en blanc pour une lisibilité maximale en mode veille
+
+    //! Anneaux de Saturne stylisés : deux traits inclinés de 30°.
+    private function drawSaturnRings(dc as Dc, planetX as Number, planetY as Number, planetSize as Number) as Void {
+        var ringAngle = Math.PI / 6;
+        var cos = Math.cos(ringAngle);
+        var sin = Math.sin(ringAngle);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(x, y, font, text, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+
+        var innerHalf = planetSize * 1.6;  // anneau principal (longueur 3,2 × rayon)
+        dc.setPenWidth(2);
+        dc.drawLine(planetX - innerHalf * cos, planetY - innerHalf * sin,
+                    planetX + innerHalf * cos, planetY + innerHalf * sin);
+
+        var outerHalf = planetSize * 1.5;  // anneau fin (longueur 3 × rayon)
+        dc.setPenWidth(1);
+        dc.drawLine(planetX - outerHalf * cos, planetY - outerHalf * sin,
+                    planetX + outerHalf * cos, planetY + outerHalf * sin);
     }
 
-    function onHide() as Void {
-        //_isInSleepMode = true;
+    //! Bandes nuageuses et Grande Tache Rouge de Jupiter.
+    private function drawJupiterDetails(dc as Dc, planetX as Number, planetY as Number, planetSize as Number) as Void {
+        dc.setColor(0xDDDDDD, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(2);
+        var bandOffset = planetSize * 0.3;
+        var bandHalfWidth = planetSize * 0.8;
+        dc.drawLine(planetX - bandHalfWidth, planetY - bandOffset, planetX + bandHalfWidth, planetY - bandOffset);
+        dc.drawLine(planetX - bandHalfWidth, planetY + bandOffset, planetX + bandHalfWidth, planetY + bandOffset);
+
+        // API Garmin : fillEllipse(x, y, a, b) attend le CENTRE et les
+        // DEMI-AXES. Les demi-axes reprennent la taille validée visuellement
+        // (5 × 2 px pour Jupiter), le centre est désormais celui voulu.
+        dc.setColor(COLOR_RED_ORANGE, Graphics.COLOR_TRANSPARENT);
+        dc.fillEllipse(planetX, planetY + (planetSize * 0.6).toNumber(), planetSize / 2, planetSize / 5);
     }
 
-    function onShow() as Void {
-        //_isInSleepMode = false;
+    // ===================== Lune =====================
+
+    //! Phase de la Lune (affichée uniquement s'il y a des notifications),
+    //! près du repère 19 h 30. Vue de l'hémisphère nord : croissant éclairé à
+    //! droite pendant la lune croissante.
+    private function drawMoonPhase(dc as Dc) as Void {
+        if (System.getDeviceSettings().notificationCount <= 0) {
+            return;
+        }
+        var moonRadius = 15;
+        var anchorAngle = (19.5 / 24.0) * DialGeometry.TWO_PI - DialGeometry.HALF_PI;
+        var center = DialGeometry.polarToScreen(_centerX, _centerY,
+            (_radiusMarkers - moonRadius - 15).toFloat(), anchorAngle.toFloat());
+        var moonX = center[0];
+        var moonY = center[1];
+
+        // Disque sombre (partie non éclairée)
+        dc.setColor(COLOR_NIGHT, Graphics.COLOR_TRANSPARENT);
+        dc.fillCircle(moonX, moonY, moonRadius);
+
+        // Partie éclairée, ligne par ligne. Le terminateur est une demi-ellipse
+        // de demi-axe horizontal R·cos(2π·phase) : fraction éclairée
+        // k = (1 − cos(2π·phase)) / 2.
+        var terminator = Math.cos(_moonPhase * DialGeometry.TWO_PI);
+        var waxing = _moonPhase <= 0.5;
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        for (var y = -moonRadius; y <= moonRadius; y++) {
+            var halfChord = Math.sqrt(moonRadius * moonRadius - y * y);
+            var limb = Math.round(halfChord).toNumber();
+            var edge = Math.round(halfChord * terminator).toNumber();
+            if (waxing) {
+                dc.drawLine(moonX + edge, moonY + y, moonX + limb, moonY + y);
+            } else {
+                dc.drawLine(moonX - limb, moonY + y, moonX - edge, moonY + y);
+            }
+        }
+
+        dc.setColor(COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
+        dc.setPenWidth(2);
+        dc.drawCircle(moonX, moonY, moonRadius);
     }
 
-    // The user has just looked at their watch. Timers and animations may be started here.
+    // ===================== Mode veille (Always-On AMOLED) =====================
+
+    //! Rendu basse consommation : fond noir, étoiles et heure en chiffres.
+    //! Tout le contenu est décalé de ≤ 4 px à chaque minute (protection
+    //! anti-marquage AMOLED recommandée par Garmin).
+    private function drawSleepMode(dc as Dc, clockTime as System.ClockTime) as Void {
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+        dc.clear();
+
+        var offset = DialGeometry.burnInOffset(clockTime.hour * 60 + clockTime.min);
+        var dx = offset[0];
+        var dy = offset[1];
+        drawStarField(dc, dx, dy);
+
+        var width = dc.getWidth();
+        var height = dc.getHeight();
+        // Heures dans le quart haut, minutes décalées vers le bas et la droite
+        drawSleepText(dc, clockTime.hour.format("%02d"), _centerX + dx, _centerY - height * 0.25 + dy);
+        drawSleepText(dc, clockTime.min.format("%02d"),
+                      _centerX + width * 0.1 + dx, _centerY - height * 0.05 + dy);
+    }
+
+    private function drawSleepText(dc as Dc, text as String, x as Numeric, y as Numeric) as Void {
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(x, y, Graphics.FONT_SYSTEM_LARGE, text,
+                    Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
+    }
+
+    //! Geste de l'utilisateur : passage en haute consommation.
     function onExitSleep() as Void {
         _isInSleepMode = false;
         WatchUi.requestUpdate();
     }
 
-    // Terminate any active timers and prepare for slow updates.
+    //! Passage en basse consommation : sur AMOLED, onUpdate() est ensuite
+    //! appelé une fois par minute ; onPartialUpdate() n'y est pas disponible.
     function onEnterSleep() as Void {
         _isInSleepMode = true;
         WatchUi.requestUpdate();
     }
-
-    function onPartialUpdate(dc as Dc) as Void {
-        // Mise à jour partielle pour économiser la batterie
-    }
-
 }
