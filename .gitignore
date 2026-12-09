@@ -1,0 +1,8 @@
+# Sorties de compilation Connect IQ (régénérées par monkeyc / VS Code)
+bin/
+
+# Métadonnées macOS
+.DS_Store
+
+# Worktrees temporaires de Claude Code
+.claude/worktrees/
